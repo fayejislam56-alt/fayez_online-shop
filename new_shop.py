@@ -1,0 +1,898 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Faiz Online Shop: responsive storefront with a PC component builder."""
+
+import json
+import os
+import re
+import secrets
+import smtplib
+import sqlite3
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from pathlib import Path
+
+from flask import Flask, abort, flash, g, redirect, render_template_string, request, session, url_for
+from markupsafe import Markup
+from werkzeug.security import check_password_hash, generate_password_hash
+
+
+APP_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.environ.get("FAYEZ_DATA_DIR", str(APP_DIR / "instance"))).expanduser()
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = DATA_DIR / "faiz_shop_v2.sqlite3"
+PUBLIC_URL = (os.environ.get("PUBLIC_BASE_URL") or "https://fayez-online-shop-c6ky.onrender.com").rstrip("/")
+SITE_NAME = "Faiz Online Shop"
+
+try:
+    _secret_path = DATA_DIR / ".faiz_shop_secret"
+    APP_SECRET = os.environ.get("FAYEZ_SECRET_KEY", "").strip()
+    if not APP_SECRET:
+        if _secret_path.exists():
+            APP_SECRET = _secret_path.read_text(encoding="utf-8").strip()
+        else:
+            APP_SECRET = secrets.token_urlsafe(48)
+            _secret_path.write_text(APP_SECRET, encoding="utf-8")
+            _secret_path.chmod(0o600)
+except OSError:
+    APP_SECRET = secrets.token_urlsafe(48)
+
+app = Flask(__name__)
+app.config.update(
+    SECRET_KEY=APP_SECRET,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SECURE=(os.environ.get("RENDER", "").lower() == "true"),
+    SESSION_COOKIE_SAMESITE="Lax",
+    PERMANENT_SESSION_LIFETIME=timedelta(days=30),
+    MAX_CONTENT_LENGTH=8 * 1024 * 1024,
+)
+
+CATEGORIES = [
+    ("processors", "প্রসেসর", "CPU", "cpu"),
+    ("motherboards", "মাদারবোর্ড", "BOARD", "motherboard"),
+    ("graphics-cards", "গ্রাফিক্স কার্ড", "GPU", "gpu"),
+    ("memory", "RAM", "RAM", "memory"),
+    ("storage", "SSD ও স্টোরেজ", "SSD", "storage"),
+    ("power-supplies", "পাওয়ার সাপ্লাই", "PSU", "psu"),
+    ("pc-cases", "PC কেস", "CASE", "case"),
+    ("monitors", "মনিটর", "DISPLAY", "monitor"),
+    ("cooling", "কুলিং", "COOL", "cooler"),
+    ("laptops", "ল্যাপটপ", "LAPTOP", ""),
+    ("peripherals", "কিবোর্ড ও মাউস", "GEAR", "peripheral"),
+    ("networking", "নেটওয়ার্কিং", "WIFI", ""),
+]
+COMPONENTS = [
+    ("cpu", "প্রসেসর"), ("motherboard", "মাদারবোর্ড"), ("gpu", "গ্রাফিক্স কার্ড"),
+    ("memory", "RAM"), ("storage", "স্টোরেজ"), ("psu", "পাওয়ার সাপ্লাই"),
+    ("case", "PC কেস"), ("cooler", "কুলার"), ("monitor", "মনিটর"),
+]
+
+
+def get_db():
+    if "db" not in g:
+        conn = sqlite3.connect(DB_PATH, timeout=15)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=15000")
+        g.db = conn
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(_error=None):
+    db = g.pop("db", None)
+    if db is not None:
+        db.close()
+
+
+def init_db():
+    db = sqlite3.connect(DB_PATH, timeout=15)
+    db.execute("PRAGMA foreign_keys=ON")
+    db.executescript("""
+      CREATE TABLE IF NOT EXISTS categories (
+        key TEXT PRIMARY KEY, name TEXT NOT NULL, icon TEXT NOT NULL, component_type TEXT NOT NULL DEFAULT ''
+      );
+      CREATE TABLE IF NOT EXISTS products (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, category_key TEXT NOT NULL,
+        component_type TEXT NOT NULL DEFAULT '', price INTEGER NOT NULL, old_price INTEGER NOT NULL DEFAULT 0,
+        stock INTEGER NOT NULL DEFAULT 0, image TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+        brand TEXT NOT NULL DEFAULT '', socket TEXT NOT NULL DEFAULT '', wattage INTEGER NOT NULL DEFAULT 0,
+        specs TEXT NOT NULL DEFAULT '{}', is_demo INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(category_key) REFERENCES categories(key)
+      );
+      CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
+        phone TEXT NOT NULL DEFAULT '', password_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS pending_registrations (
+        email TEXT PRIMARY KEY, name TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '',
+        password_hash TEXT NOT NULL, otp_hash TEXT NOT NULL, expires_at REAL NOT NULL,
+        sent_at REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, order_number TEXT NOT NULL UNIQUE, user_id INTEGER NOT NULL,
+        customer_name TEXT NOT NULL, email TEXT NOT NULL, phone TEXT NOT NULL, address TEXT NOT NULL,
+        payment_method TEXT NOT NULL, payment_reference TEXT NOT NULL DEFAULT '', total INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'নতুন', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(user_id) REFERENCES users(id)
+      );
+      CREATE TABLE IF NOT EXISTS order_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL, product_id INTEGER,
+        product_name TEXT NOT NULL, quantity INTEGER NOT NULL, unit_price INTEGER NOT NULL,
+        FOREIGN KEY(order_id) REFERENCES orders(id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS wishlist (
+        user_id INTEGER NOT NULL, product_id INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(user_id, product_id), FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+        FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_key, active);
+      CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, created_at DESC);
+    """)
+    if not db.execute("SELECT 1 FROM categories LIMIT 1").fetchone():
+        db.executemany("INSERT INTO categories(key,name,icon,component_type) VALUES(?,?,?,?)", CATEGORIES)
+    if not db.execute("SELECT 1 FROM products LIMIT 1").fetchone():
+        image = "https://images.unsplash.com/photo-1593642632823-8f785ba67e45?auto=format&fit=crop&w=800&q=78"
+        demo = [
+          ("Core Nova 6-Core Processor", "processors", "cpu", 18900, 20900, 8, "LGA1700", 125, "Nova", "ছয় কোরের ডেমো প্রসেসর। আসল পণ্যের বিবরণ অ্যাডমিন প্যানেল থেকে দিন."),
+          ("Core Nova 8-Core Processor", "processors", "cpu", 27900, 30900, 5, "AM5", 170, "Nova", "গেমিং ও কাজের জন্য ডেমো প্রসেসর."),
+          ("B760 Creator Motherboard", "motherboards", "motherboard", 16900, 18500, 7, "LGA1700", 0, "Forge", "LGA1700 সকেটের ডেমো মাদারবোর্ড."),
+          ("B650 Gaming Motherboard", "motherboards", "motherboard", 21800, 23900, 6, "AM5", 0, "Forge", "AM5 সকেটের ডেমো মাদারবোর্ড."),
+          ("GeForce RTX 4060 8GB", "graphics-cards", "gpu", 38900, 42500, 4, "", 165, "Pixel", "ডেমো গ্রাফিক্স কার্ড; স্টক ও স্পেসিফিকেশন যাচাই করুন."),
+          ("GeForce RTX 4070 Super 12GB", "graphics-cards", "gpu", 82900, 89900, 2, "", 220, "Pixel", "উচ্চ পারফরম্যান্সের ডেমো গ্রাফিক্স কার্ড."),
+          ("16GB DDR5 5600 Memory Kit", "memory", "memory", 6200, 6900, 20, "", 0, "Byte", "১৬GB ডুয়াল-চ্যানেল ডেমো মেমরি."),
+          ("32GB DDR5 6000 Memory Kit", "memory", "memory", 11200, 12500, 14, "", 0, "Byte", "৩২GB ডুয়াল-চ্যানেল ডেমো মেমরি."),
+          ("1TB NVMe Gen4 SSD", "storage", "storage", 8500, 9700, 18, "", 0, "Swift", "দ্রুত ১TB NVMe ডেমো SSD."),
+          ("2TB NVMe Gen4 SSD", "storage", "storage", 14900, 16900, 10, "", 0, "Swift", "বড় স্টোরেজের ডেমো SSD."),
+          ("750W 80+ Gold Power Supply", "power-supplies", "psu", 11900, 13500, 8, "", 750, "Volt", "৮০+ গোল্ড ডেমো পাওয়ার সাপ্লাই."),
+          ("850W 80+ Gold Power Supply", "power-supplies", "psu", 15900, 17700, 5, "", 850, "Volt", "উচ্চ ক্ষমতার ডেমো পাওয়ার সাপ্লাই."),
+          ("Airflow Mid-Tower PC Case", "pc-cases", "case", 7900, 8900, 9, "", 0, "Frame", "এয়ারফ্লো প্যানেলের ডেমো PC কেস."),
+          ("27-inch QHD 165Hz Monitor", "monitors", "monitor", 31900, 34900, 5, "", 0, "View", "QHD গেমিংয়ের ডেমো মনিটর."),
+          ("240mm Liquid CPU Cooler", "cooling", "cooler", 10900, 12300, 7, "", 0, "Breeze", "ডেমো লিকুইড কুলার."),
+          ("Wireless Mechanical Keyboard", "peripherals", "peripheral", 5900, 6500, 12, "", 0, "Click", "ডেমো ওয়্যারলেস মেকানিক্যাল কিবোর্ড."),
+          ("Wireless Precision Mouse", "peripherals", "peripheral", 2600, 3100, 15, "", 0, "Click", "ডেমো ওয়্যারলেস মাউস."),
+          ("Creator 15-inch Laptop", "laptops", "", 98500, 109000, 3, "", 0, "Studio", "১৫ ইঞ্চি ক্রিয়েটর ল্যাপটপের ডেমো লিস্টিং."),
+          ("Wi-Fi 6 Dual-Band Router", "networking", "", 6900, 7800, 11, "", 0, "Link", "ডুয়াল-ব্যান্ড ডেমো রাউটার."),
+        ]
+        db.executemany("""INSERT INTO products(name,category_key,component_type,price,old_price,stock,image,description,
+          brand,socket,wattage,specs,is_demo) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)""",
+          [(n,c,t,p,o,s,image,d,b,so,w,json.dumps({"Demo listing": "Update from admin"})) for n,c,t,p,o,s,so,w,b,d in demo])
+    db.commit()
+    db.close()
+
+
+def csrf():
+    return Markup('<input type="hidden" name="csrf_token" value="{}">'.format(session.get("csrf_token", "")))
+
+
+@app.before_request
+def protect_forms():
+    session.setdefault("csrf_token", secrets.token_urlsafe(24))
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        supplied = request.form.get("csrf_token", "")
+        expected = session.get("csrf_token", "")
+        if not expected or not secrets.compare_digest(supplied, expected):
+            abort(400, description="ফর্মের নিরাপত্তা যাচাই করা যায়নি। পেজটি রিফ্রেশ করে আবার চেষ্টা করুন।")
+
+
+@app.after_request
+def security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    return response
+
+
+BASE_HTML = r'''<!doctype html><html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ title }} · Faiz Online Shop</title><meta name="description" content="{{ description }}"><meta name="theme-color" content="#101827">
+<link rel="canonical" href="{{ canonical }}"><meta property="og:type" content="website"><meta property="og:site_name" content="Faiz Online Shop"><meta property="og:title" content="{{ title }} · Faiz Online Shop"><meta property="og:description" content="{{ description }}"><meta property="og:url" content="{{ canonical }}">
+<meta name="twitter:card" content="summary"><style>
+:root{--ink:#172033;--muted:#667085;--navy:#101827;--navy2:#17243a;--orange:#ff9c2a;--orange2:#f28018;--line:#e7ebf1;--bg:#f5f7fa;--card:#fff;--green:#167a55;--radius:17px}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}a{color:inherit;text-decoration:none}button,input,select,textarea{font:inherit}button,.btn{cursor:pointer}.topline{background:#0c1422;color:#e9eef7;text-align:center;padding:6px 10px;font-size:12px}.header{background:var(--navy);color:#fff;position:sticky;top:0;z-index:20;box-shadow:0 5px 20px #0c142233}.headrow{max-width:1280px;margin:auto;padding:13px 18px;display:flex;align-items:center;gap:22px}.brand{font-weight:900;font-size:21px;letter-spacing:-.7px;white-space:nowrap}.brand strong{color:var(--orange)}.search{display:flex;flex:1;min-width:120px;height:44px;border-radius:10px;overflow:hidden;background:#fff}.search input{border:0;outline:0;padding:0 13px;min-width:0;flex:1}.search button{border:0;background:var(--orange);padding:0 17px;color:#222;font-weight:800}.headlinks{display:flex;align-items:center;gap:15px;white-space:nowrap;font-size:13px}.headlinks a:hover,.nav a:hover{color:var(--orange)}.cartlink{background:#ffffff17;border-radius:10px;padding:8px 10px}.badgecount{display:inline-grid;place-items:center;background:var(--orange);color:#171717;border-radius:99px;min-width:21px;height:21px;font-size:11px;font-weight:900}.nav{background:var(--navy2);overflow:auto}.navinner{max-width:1280px;margin:auto;display:flex;gap:21px;padding:9px 18px;font-size:13px;white-space:nowrap}.nav .builder-link{color:#ffd18e;font-weight:800}.wrap{max-width:1280px;margin:0 auto;padding:23px 18px 60px}.crumb{font-size:12px;color:var(--muted);margin-bottom:14px}.hero{display:grid;grid-template-columns:1.35fr .65fr;gap:18px;margin:4px 0 24px}.hero-main{min-height:320px;background:linear-gradient(115deg,#101827 0%,#203654 60%,#3b5270 100%);border-radius:24px;padding:clamp(25px,5vw,58px);color:#fff;display:flex;flex-direction:column;justify-content:center;overflow:hidden;position:relative}.hero-main:after{content:"";position:absolute;width:290px;height:290px;border:50px solid #ffffff12;border-radius:50%;right:-50px;top:-60px}.hero-kicker{color:#ffc66f;font-weight:800;letter-spacing:1.7px;text-transform:uppercase;font-size:12px}.hero h1{font-size:clamp(29px,4vw,48px);line-height:1.12;letter-spacing:-1.5px;margin:12px 0}.hero p{max-width:620px;color:#dce5f2}.hero-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}.hero-side{border-radius:24px;background:linear-gradient(145deg,#fff1dd,#ffe2b8);padding:24px;display:flex;flex-direction:column;justify-content:space-between;min-height:320px}.hero-side small{color:#9a5317;font-weight:800;letter-spacing:1px}.hero-side h2{font-size:27px;line-height:1.2;margin:12px 0}.builder-graphic{font-size:44px;letter-spacing:7px;color:#ba6819}.btn{border:0;border-radius:10px;display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:11px 16px;font-weight:800;transition:.16s}.btn:hover{transform:translateY(-1px);filter:brightness(1.03)}.btn-primary{background:var(--orange);color:#18202d}.btn-dark{background:var(--navy);color:#fff}.btn-outline{background:#fff;border:1px solid var(--line);color:var(--ink)}.btn-small{padding:7px 10px;font-size:12px}.trust{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:0 0 30px}.trust div{background:#fff;border:1px solid var(--line);border-radius:13px;padding:13px;display:flex;align-items:center;gap:10px}.trust b{display:block;font-size:13px}.trust small{color:var(--muted);font-size:11px}.section{margin:30px 0}.sect-head{display:flex;justify-content:space-between;gap:12px;align-items:end;margin:0 0 14px}.sect-head h2{font-size:23px;letter-spacing:-.6px;margin:0}.sect-head p{color:var(--muted);font-size:13px;margin:4px 0 0}.textlink{font-weight:800;color:#80500f;font-size:13px}.category-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:11px}.category-card{background:#fff;border:1px solid var(--line);border-radius:14px;text-align:center;padding:17px 8px;transition:.18s}.category-card:hover{transform:translateY(-3px);border-color:#ffbe6b;box-shadow:0 10px 25px #17203310}.category-icon{font-size:22px;font-weight:900;color:#80500f;letter-spacing:-1px}.category-card b{font-size:13px;display:block;margin-top:5px}.product-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}.product-card{background:#fff;border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;display:flex;flex-direction:column;min-width:0;transition:box-shadow .18s,transform .18s}.product-card:hover{transform:translateY(-2px);box-shadow:0 14px 30px #10182712}.product-img{width:100%;height:190px;object-fit:cover;background:linear-gradient(135deg,#e9edf2,#fff)}.product-content{padding:13px;display:flex;flex-direction:column;flex:1}.product-brand{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.7px}.product-title{font-weight:750;line-height:1.35;margin:5px 0 9px;min-height:40px}.price{font-size:20px;font-weight:900;letter-spacing:-.4px}.old-price{text-decoration:line-through;color:#9299a7;font-size:12px;margin-left:6px}.stock{font-size:11px;color:var(--green);margin:3px 0 10px}.card-actions{display:flex;gap:7px;margin-top:auto}.card-actions form{flex:1}.card-actions .btn{width:100%}.builder-preview{background:#111b2a;color:#fff;border-radius:21px;padding:25px;display:grid;grid-template-columns:1fr auto;gap:20px;align-items:center}.builder-preview h2{margin:0 0 7px;font-size:23px}.builder-preview p{color:#cbd4e0;margin:0}.builder-preview .chip{color:#ffd18e;font-size:12px;font-weight:800}.alert{padding:12px 15px;border-radius:11px;margin:0 0 12px;background:#edf6ff;border:1px solid #cbe2fa}.alert-success{background:#eaf8f1;border-color:#c4ead7}.alert-danger{background:#fff0ed;border-color:#f5c4b9}.alert-warning{background:#fff7e7;border-color:#f5dfad}.panel{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:20px}.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px}.field{display:flex;flex-direction:column;gap:5px}.field label{font-size:12px;font-weight:800}.field input,.field select,.field textarea,.toolbar select,.toolbar input{border:1px solid #d9dfe8;background:#fff;border-radius:9px;min-height:42px;padding:9px 11px;color:var(--ink);width:100%}.field textarea{min-height:95px;resize:vertical}.toolbar{display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin:15px 0}.toolbar input{max-width:360px}.toolbar select{max-width:220px}.builder-row{display:grid;grid-template-columns:175px 1fr 90px;gap:12px;align-items:center;padding:13px 0;border-bottom:1px solid var(--line)}.builder-row:last-child{border:0}.builder-row label{font-weight:800}.builder-total{font-size:27px;font-weight:900}.cart-table{width:100%;border-collapse:collapse}.cart-table td,.cart-table th{padding:12px 8px;border-bottom:1px solid var(--line);text-align:left}.cart-layout{display:grid;grid-template-columns:1.6fr .8fr;gap:18px}.summary{position:sticky;top:145px;height:max-content}.footer{background:#101827;color:#dbe2ed;padding:35px 18px}.footer-inner{max-width:1280px;margin:auto;display:grid;grid-template-columns:2fr 1fr 1fr;gap:28px}.footer small{color:#aeb8c7}.empty{text-align:center;padding:50px 15px;color:var(--muted)}.notice{font-size:12px;color:#78602d;background:#fff7e7;border-radius:10px;padding:10px 12px;margin:12px 0}.split{display:flex;align-items:center;justify-content:space-between;gap:10px}.admin-nav{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:15px}.admin-row{display:grid;grid-template-columns:2fr 1fr 1fr;gap:10px;padding:12px 0;border-bottom:1px solid var(--line)}
+@media(max-width:900px){.headrow{gap:12px}.headlinks{gap:8px}.headlinks .optional{display:none}.product-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.category-grid{grid-template-columns:repeat(4,minmax(0,1fr))}.hero{grid-template-columns:1fr}.hero-main{min-height:275px}.hero-side{min-height:200px}.cart-layout{grid-template-columns:1fr}.summary{position:static}}
+@media(max-width:620px){.topline{font-size:11px}.headrow{padding:10px;flex-wrap:wrap}.brand{font-size:18px}.search{order:3;flex-basis:100%;height:41px}.headlinks{margin-left:auto;font-size:12px}.headlinks .optional{display:none}.navinner{gap:15px;padding:9px 12px}.wrap{padding:15px 11px 45px}.hero-main{padding:25px 20px;min-height:300px;border-radius:18px}.hero h1{font-size:34px}.hero-side{padding:20px;border-radius:18px}.trust{grid-template-columns:repeat(2,1fr);gap:7px}.trust div{padding:9px}.trust small{font-size:10px}.category-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}.category-card{padding:12px 5px}.category-card b{font-size:11px}.product-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.product-img{height:140px}.product-content{padding:10px}.product-title{font-size:13px;min-height:36px}.price{font-size:17px}.card-actions{gap:5px}.card-actions .btn{padding:8px 7px;font-size:11px}.builder-preview{grid-template-columns:1fr;padding:19px}.builder-row{grid-template-columns:1fr auto;gap:4px}.builder-row select{grid-column:1 / -1;grid-row:2}.form-grid{grid-template-columns:1fr}.footer-inner{grid-template-columns:1fr;gap:16px}.sect-head h2{font-size:20px}.cart-table thead{display:none}.cart-table tr{display:grid;grid-template-columns:1fr auto;gap:3px;padding:10px 0}.cart-table td{border:0;padding:3px}.cart-table td:first-child{font-weight:750}.admin-row{grid-template-columns:1fr 1fr}.admin-row>*:first-child{grid-column:1/-1}}
+</style></head><body><div class="topline">বাংলাদেশজুড়ে ডেলিভারি · নিরাপদ অর্ডার · PC Build সহায়তা</div>
+<header class="header"><div class="headrow"><a class="brand" href="{{ url_for('home') }}">FAIZ <strong>ONLINE SHOP</strong></a>
+<form class="search" action="{{ url_for('shop') }}" method="get"><input name="q" value="{{ request.args.get('q','') }}" placeholder="পণ্য, ব্র্যান্ড বা SKU খুঁজুন" aria-label="পণ্য খুঁজুন"><button type="submit">খুঁজুন</button></form>
+<div class="headlinks"><a class="optional" href="{{ url_for('orders') if session.get('user_id') else url_for('login') }}">অ্যাকাউন্ট</a><a class="optional" href="{{ url_for('wishlist_page') }}">পছন্দ</a><a class="cartlink" href="{{ url_for('cart') }}">কার্ট <span class="badgecount">{{ cart_count }}</span></a></div></div>
+<nav class="nav"><div class="navinner"><a href="{{ url_for('shop') }}">সব পণ্য</a>{% for c in categories %}<a href="{{ url_for('shop',cat=c['key']) }}">{{ c['name'] }}</a>{% endfor %}<a class="builder-link" href="{{ url_for('pc_builder') }}">PC Builder ↗</a></div></nav></header>
+<main class="wrap">{% with messages=get_flashed_messages(with_categories=true) %}{% for kind,msg in messages %}<div class="alert {{ 'alert-'+kind if kind in ['success','danger','warning'] else '' }}">{{ msg }}</div>{% endfor %}{% endwith %}{{ content }}</main>
+<footer class="footer"><div class="footer-inner"><div><a class="brand" href="{{ url_for('home') }}">FAIZ <strong>ONLINE SHOP</strong></a><p>কম্পিউটার, যন্ত্রাংশ ও দৈনন্দিন প্রযুক্তিপণ্যের অনলাইন শপ।</p><small>ডেমো ক্যাটালগের পণ্য ও মূল্য অ্যাডমিন প্যানেলে যাচাই করে প্রকাশ করুন।</small></div><div><b>কেনাকাটা</b><p><a href="{{ url_for('shop') }}">সব পণ্য</a><br><a href="{{ url_for('pc_builder') }}">PC Builder</a><br><a href="{{ url_for('cart') }}">শপিং কার্ট</a></p></div><div><b>সাহায্য</b><p><a href="{{ url_for('orders') if session.get('user_id') else url_for('login') }}">অর্ডার ও অ্যাকাউন্ট</a><br><a href="{{ url_for('admin_login') }}">স্টোর অ্যাডমিন</a></p></div></div></footer></body></html>'''
+
+
+def category_rows():
+    return get_db().execute("SELECT key,name,icon,component_type FROM categories ORDER BY rowid").fetchall()
+
+
+def cart_count():
+    return sum(max(0, int(q)) for q in session.get("cart", {}).values())
+
+
+def page(template, title="Faiz Online Shop", description="অনলাইনে কম্পিউটার, PC পার্টস ও প্রযুক্তিপণ্য কিনুন।", canonical=None, **context):
+    base = {
+        "title": title, "description": description, "canonical": canonical or (PUBLIC_URL + request.path),
+        "categories": category_rows(), "cart_count": cart_count(), "csrf_token": session.get("csrf_token", ""),
+        "csrf": csrf(),
+        "google_enabled": bool(os.environ.get("GOOGLE_CLIENT_ID") and os.environ.get("GOOGLE_CLIENT_SECRET")),
+    }
+    base.update(context)
+    rendered = render_template_string(template, **base)
+    return render_template_string(BASE_HTML, content=Markup(rendered), **base)
+
+
+def product_card_template():
+    return r'''<article class="product-card"><a href="{{ url_for('product_detail',pid=p['id']) }}"><img class="product-img" src="{{ p['image'] }}" alt="{{ p['name'] }}" loading="lazy" onerror="this.style.opacity='.12'"></a><div class="product-content"><span class="product-brand">{{ p['brand'] or p['category_name'] }}</span><a class="product-title" href="{{ url_for('product_detail',pid=p['id']) }}">{{ p['name'] }}</a><div><span class="price">৳ {{ '{:,}'.format(p['price']) }}</span>{% if p['old_price']>p['price'] %}<span class="old-price">৳ {{ '{:,}'.format(p['old_price']) }}</span>{% endif %}</div><div class="stock">{{ 'স্টকে আছে' if p['stock']>0 else 'স্টক শেষ' }}</div><div class="card-actions"><form method="post" action="{{ url_for('add_to_cart',pid=p['id']) }}">{{ csrf }}<input type="hidden" name="quantity" value="1"><button class="btn btn-primary btn-small" {{ 'disabled' if p['stock']<1 }}>কার্টে যোগ</button></form><form method="post" action="{{ url_for('wishlist_toggle',pid=p['id']) }}">{{ csrf }}<button class="btn btn-outline btn-small" title="পছন্দে রাখুন">♡</button></form></div></div></article>'''
+
+
+def render_product_card(p):
+    return render_template_string(product_card_template(), p=p, csrf=csrf())
+
+
+HOME = r'''<section class="hero"><div class="hero-main"><span class="hero-kicker">FAIZ ONLINE · TECH & MORE</span><h1>তোমার পরের সেটআপ<br>শুরু হোক এখান থেকে</h1><p>ভালো পণ্য খুঁজুন, পিসির যন্ত্রাংশ মিলিয়ে নিন, এক জায়গায় অর্ডার করুন।</p><div class="hero-actions"><a class="btn btn-primary" href="{{ url_for('shop') }}">কেনাকাটা শুরু করুন →</a><a class="btn btn-outline" href="{{ url_for('pc_builder') }}">PC Build করুন</a></div></div><aside class="hero-side"><div><small>নিজের PC নিজেই সাজান</small><h2>কম্পোনেন্ট বাছুন,<br>কম্প্যাটিবিলিটি দেখুন</h2><p>প্রসেসর থেকে পাওয়ার সাপ্লাই—মোট দাম এক নজরে।</p></div><div class="split"><span class="builder-graphic">CPU + GPU</span><a class="btn btn-dark" href="{{ url_for('pc_builder') }}">Builder খুলুন</a></div></aside></section>
+<div class="trust"><div><span>✓</span><span><b>সহজ অর্ডার</b><small>মোবাইল ও ডেস্কটপে</small></span></div><div><span>▣</span><span><b>অর্ডার ট্র্যাক</b><small>অ্যাকাউন্টে স্ট্যাটাস</small></span></div><div><span>⚙</span><span><b>PC Builder</b><small>মিলিয়ে উপাদান বাছুন</small></span></div><div><span>৳</span><span><b>বাংলাদেশি মূল্য</b><small>টাকায় দাম দেখুন</small></span></div></div>
+<section class="section"><div class="sect-head"><div><h2>জনপ্রিয় বিভাগ</h2><p>দ্রুত আপনার দরকারি ক্যাটাগরিতে যান</p></div><a class="textlink" href="{{ url_for('shop') }}">সব পণ্য →</a></div><div class="category-grid">{% for c in categories %}<a class="category-card" href="{{ url_for('shop',cat=c['key']) }}"><span class="category-icon">{{ c['icon'] }}</span><b>{{ c['name'] }}</b></a>{% endfor %}</div></section>
+<section class="section"><div class="builder-preview"><div><span class="chip">CUSTOM PC BUILDER</span><h2>যন্ত্রাংশ মিলিয়ে পিসি বানান</h2><p>সকেট মিল, আনুমানিক পাওয়ার ও মোট বাজেট—সব এক স্ক্রিনে।</p></div><a class="btn btn-primary" href="{{ url_for('pc_builder') }}">এখনই শুরু করুন →</a></div></section>
+<section class="section"><div class="sect-head"><div><h2>নতুন ও জনপ্রিয় পণ্য</h2><p>ডেমো পণ্য অ্যাডমিন প্যানেল থেকে আসল তালিকায় বদলান</p></div><a class="textlink" href="{{ url_for('shop') }}">আরও দেখুন →</a></div><div class="product-grid">{% for p in products %}{{ card(p=p)|safe }}{% endfor %}</div></section>
+<div class="notice">শুরুতে নমুনা পণ্য দেখানো হয়েছে। লাইভ বিক্রির আগে অ্যাডমিন প্যানেলে আসল ছবি, মূল্য, স্টক ও বিবরণ বসান।</div>'''
+
+SHOP = r'''<div class="crumb"><a href="{{ url_for('home') }}">হোম</a> / পণ্য</div><div class="sect-head"><div><h2>{{ heading }}</h2><p>{{ products|length }}টি ফলাফল</p></div></div><form class="toolbar" method="get"><input name="q" value="{{ q }}" placeholder="নাম বা ব্র্যান্ড খুঁজুন"><select name="cat"><option value="">সব ক্যাটাগরি</option>{% for c in categories %}<option value="{{ c['key'] }}" {{ 'selected' if cat==c['key'] }}>{{ c['name'] }}</option>{% endfor %}</select><select name="sort"><option value="">প্রাসঙ্গিক</option><option value="price">দাম: কম থেকে বেশি</option><option value="price_desc">দাম: বেশি থেকে কম</option></select><button class="btn btn-dark">ফিল্টার করুন</button></form><div class="product-grid">{% for p in products %}{{ card(p=p)|safe }}{% else %}<div class="panel empty">এই অনুসন্ধানে পণ্য পাওয়া যায়নি। অন্য শব্দ দিয়ে খুঁজুন।</div>{% endfor %}</div>'''
+
+PRODUCT = r'''<div class="crumb"><a href="{{ url_for('home') }}">হোম</a> / <a href="{{ url_for('shop',cat=p['category_key']) }}">{{ p['category_name'] }}</a> / {{ p['name'] }}</div><div class="panel" style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:25px"><img src="{{ p['image'] }}" alt="{{ p['name'] }}" style="width:100%;max-height:480px;object-fit:cover;border-radius:14px;background:#f1f3f7"><div><span class="product-brand">{{ p['brand'] }}</span><h1 style="font-size:30px;line-height:1.2">{{ p['name'] }}</h1><p>{{ p['description'] }}</p><div class="price" style="font-size:29px">৳ {{ '{:,}'.format(p['price']) }} {% if p['old_price']>p['price'] %}<span class="old-price">৳ {{ '{:,}'.format(p['old_price']) }}</span>{% endif %}</div><p class="stock">{{ p['stock'] }}টি স্টকে আছে</p>{% if p['is_demo'] %}<div class="notice">এটি নমুনা তালিকা। অর্ডারের আগে অ্যাডমিন যেন পণ্য ও স্টক যাচাই করেন।</div>{% endif %}<form method="post" action="{{ url_for('add_to_cart',pid=p['id']) }}" class="split" style="justify-content:flex-start;margin:18px 0">{{ csrf }}<input type="number" name="quantity" value="1" min="1" max="{{ p['stock'] }}" style="width:85px;padding:10px;border:1px solid var(--line);border-radius:9px"><button class="btn btn-primary" {{ 'disabled' if p['stock']<1 }}>কার্টে যোগ করুন</button></form><form method="post" action="{{ url_for('wishlist_toggle',pid=p['id']) }}">{{ csrf }}<button class="btn btn-outline">♡ পছন্দের তালিকায় রাখুন</button></form><hr><small>ক্যাটাগরি: {{ p['category_name'] }} · ব্র্যান্ড: {{ p['brand'] or '—' }}</small></div></div><section class="section"><h2>আরও পণ্য</h2><div class="product-grid">{% for p in related %}{{ card(p=p)|safe }}{% endfor %}</div></section>'''
+
+BUILDER = r'''<div class="crumb"><a href="{{ url_for('home') }}">হোম</a> / PC Builder</div><div class="builder-preview" style="margin-bottom:17px"><div><span class="chip">FAIZ PC BUILDER</span><h2>নিজের PC সেটআপ তৈরি করুন</h2><p>CPU ও motherboard socket মিলিয়ে বাছুন; PSU wattage-ও হিসাব হবে।</p></div><div class="builder-total">৳ <span id="builder-total">0</span></div></div><div class="panel"><form method="post" action="{{ url_for('pc_builder') }}">{{ csrf }}{% for key,label in components %}<div class="builder-row"><label for="part-{{ key }}">{{ label }}</label><select class="part-select" id="part-{{ key }}" name="part_{{ key }}"><option value="">-- বাছাই করুন --</option>{% for p in by_type.get(key,[]) %}<option value="{{ p['id'] }}" data-price="{{ p['price'] }}" data-socket="{{ p['socket'] }}" data-wattage="{{ p['wattage'] }}" {{ 'selected' if selected.get(key)==p['id'] }}>{{ p['name'] }} · ৳ {{ '{:,}'.format(p['price']) }}{% if p['stock']==0 %} · স্টক নেই{% endif %}</option>{% endfor %}</select><span class="textlink">{{ by_type.get(key,[])|length }}টি</span></div>{% endfor %}<div class="split" style="margin-top:18px;flex-wrap:wrap"><div><b>আনুমানিক বিদ্যুৎ চাহিদা</b><div id="power-note" class="product-brand">উপাদান বাছাই করলে হিসাব হবে</div></div><button class="btn btn-primary" type="submit">নির্বাচিত পার্টস কার্টে নিন →</button></div></form></div><div class="notice">Builder-এর ডেমো তালিকা; পার্টসের সঠিক compatibility, BIOS, dimensions ও stock বিক্রির আগে যাচাই করুন।</div><script>
+function calcBuild(){var total=0,watts=0,els=document.querySelectorAll('.part-select');els.forEach(function(s){var o=s.options[s.selectedIndex];if(o&&o.value){total+=Number(o.dataset.price||0);if(s.name==='part_cpu'||s.name==='part_gpu')watts+=Number(o.dataset.wattage||0);}});document.getElementById('builder-total').textContent=total.toLocaleString('en-US');document.getElementById('power-note').textContent=watts?'আনুমানিক CPU/GPU power '+watts+'W · PSU headroom-সহ নিন':'প্রসেসর/GPU বাছাই করলে হিসাব হবে';}document.querySelectorAll('.part-select').forEach(function(s){s.addEventListener('change',calcBuild)});calcBuild();</script>'''
+
+AUTH = r'''<div style="max-width:510px;margin:25px auto" class="panel"><h1>{{ heading }}</h1><p class="product-brand">{{ subheading }}</p><form method="post">{{ csrf }}{% if mode=='register' %}<div class="field" style="margin:12px 0"><label>আপনার নাম</label><input name="name" autocomplete="name" required maxlength="120"></div>{% endif %}<div class="field" style="margin:12px 0"><label>ইমেইল</label><input type="email" name="email" autocomplete="email" required></div>{% if mode=='register' %}<div class="field" style="margin:12px 0"><label>WhatsApp নম্বর (ঐচ্ছিক)</label><input name="phone" autocomplete="tel" placeholder="+8801XXXXXXXXX"></div>{% endif %}<div class="field" style="margin:12px 0"><label>পাসওয়ার্ড</label><input type="password" name="password" autocomplete="{{ 'new-password' if mode=='register' else 'current-password' }}" minlength="8" required></div><button class="btn btn-primary" style="width:100%;margin-top:5px">{{ 'OTP পাঠিয়ে অ্যাকাউন্ট তৈরি করুন' if mode=='register' else 'লগইন করুন' }}</button></form>{% if mode=='register' %}<div class="notice">WhatsApp সেটআপ থাকলে OTP সেখানে যাবে; অন্যথায় ইমেইলে পাঠানো হবে।</div>{% endif %}{% if google_enabled and mode=='login' %}<a class="btn btn-outline" style="width:100%;margin-top:11px" href="{{ url_for('oauth_start') }}">Google দিয়ে লগইন</a>{% endif %}<p style="margin-top:16px">{% if mode=='register' %}আগে থেকেই অ্যাকাউন্ট আছে? <a class="textlink" href="{{ url_for('login') }}">লগইন</a>{% else %}নতুন? <a class="textlink" href="{{ url_for('register') }}">অ্যাকাউন্ট খুলুন</a>{% endif %}</p></div>'''
+
+CART = r'''<div class="sect-head"><div><h1>তোমার কার্ট</h1><p>{{ items|length }} ধরনের পণ্য</p></div><a class="textlink" href="{{ url_for('shop') }}">← কেনাকাটা চালিয়ে যাও</a></div>{% if items %}<div class="cart-layout"><div class="panel"><form method="post" action="{{ url_for('cart_update') }}">{{ csrf }}<table class="cart-table"><thead><tr><th>পণ্য</th><th>দাম</th><th>পরিমাণ</th><th>মোট</th><th></th></tr></thead><tbody>{% for i in items %}<tr><td><a href="{{ url_for('product_detail',pid=i['id']) }}">{{ i['name'] }}</a></td><td>৳ {{ '{:,}'.format(i['price']) }}</td><td><input type="number" name="qty_{{ i['id'] }}" value="{{ i['quantity'] }}" min="0" max="99" style="width:70px;padding:6px;border:1px solid var(--line);border-radius:7px"></td><td>৳ {{ '{:,}'.format(i['price']*i['quantity']) }}</td><td><button class="btn btn-outline btn-small" name="remove" value="{{ i['id'] }}">সরান</button></td></tr>{% endfor %}</tbody></table><button class="btn btn-outline btn-small" style="margin-top:12px">কার্ট আপডেট</button></form></div><aside class="panel summary"><h3>অর্ডার সারাংশ</h3><div class="split"><span>সাবটোটাল</span><b>৳ {{ '{:,}'.format(total) }}</b></div><p class="product-brand">ডেলিভারি চার্জ ঠিকানার ভিত্তিতে নিশ্চিত হবে।</p><a class="btn btn-primary" style="width:100%" href="{{ url_for('checkout') }}">চেকআউটে যান →</a></aside></div>{% else %}<div class="panel empty"><h2>কার্ট এখনো খালি</h2><p>পণ্য যোগ করলে এখানে দেখা যাবে।</p><a class="btn btn-primary" href="{{ url_for('shop') }}">পণ্য দেখুন</a></div>{% endif %}'''
+
+CHECKOUT = r'''<div class="crumb"><a href="{{ url_for('cart') }}">কার্ট</a> / চেকআউট</div><h1>অর্ডার সম্পন্ন করুন</h1><div class="cart-layout"><form class="panel" method="post">{{ csrf }}<div class="form-grid"><div class="field"><label>নাম</label><input name="customer_name" value="{{ user_name }}" required></div><div class="field"><label>ইমেইল</label><input type="email" name="email" value="{{ user_email }}" required></div><div class="field"><label>ফোন নম্বর</label><input name="phone" value="{{ user_phone }}" required></div><div class="field"><label>পেমেন্ট</label><select name="payment_method"><option value="cod">ক্যাশ অন ডেলিভারি</option><option value="bkash">বিকাশ (ম্যানুয়াল কনফার্মেশন)</option></select></div><div class="field" style="grid-column:1/-1"><label>সম্পূর্ণ ডেলিভারি ঠিকানা</label><textarea name="address" required></textarea></div><div class="field" style="grid-column:1/-1"><label>বিকাশ Transaction ID (বিকাশ বাছলে)</label><input name="payment_reference" placeholder="ঐচ্ছিক; পেমেন্ট গেটওয়ে সংযুক্ত নয়"></div></div><div class="notice">বিকাশ পেমেন্ট এখানে স্বয়ংক্রিয়ভাবে নেওয়া হয় না। স্টোর মালিক অর্ডার নিশ্চিত করে পেমেন্ট নির্দেশনা দেবেন।</div><button class="btn btn-primary">অর্ডার নিশ্চিত করুন</button></form><aside class="panel summary"><h3>তোমার পণ্য</h3>{% for i in items %}<div class="split"><span>{{ i['name'] }} × {{ i['quantity'] }}</span><b>৳ {{ '{:,}'.format(i['price']*i['quantity']) }}</b></div>{% endfor %}<hr><div class="split"><b>মোট</b><b class="price">৳ {{ '{:,}'.format(total) }}</b></div></aside></div>'''
+
+ORDER_DONE = r'''<div class="panel empty"><span class="category-icon">✓</span><h1>অর্ডার গ্রহণ করা হয়েছে</h1><p>অর্ডার নম্বর <b>{{ order_number }}</b></p><p>অর্ডারের অবস্থা ও বিবরণ তোমার অ্যাকাউন্টে দেখা যাবে।</p><a class="btn btn-primary" href="{{ url_for('orders') }}">আমার অর্ডার</a><a class="btn btn-outline" href="{{ url_for('shop') }}">আরও কেনাকাটা</a></div>'''
+
+ORDERS = r'''<h1>আমার অর্ডার</h1>{% if rows %}<div class="panel">{% for o in rows %}<div class="admin-row"><div><b>{{ o['order_number'] }}</b><div class="product-brand">{{ o['created_at'] }}</div></div><div>৳ {{ '{:,}'.format(o['total']) }}</div><div><span class="btn btn-outline btn-small">{{ o['status'] }}</span></div></div>{% endfor %}</div>{% else %}<div class="panel empty">এখনো কোনো অর্ডার নেই। <a class="textlink" href="{{ url_for('shop') }}">পণ্য দেখুন</a></div>{% endif %}'''
+
+ADMIN_LOGIN = r'''<div style="max-width:450px;margin:30px auto" class="panel"><h1>স্টোর অ্যাডমিন</h1><form method="post">{{ csrf }}<div class="field"><label>ইউজারনেম</label><input name="username" required></div><div class="field" style="margin:12px 0"><label>পাসওয়ার্ড</label><input name="password" type="password" required></div><button class="btn btn-dark">লগইন</button></form></div>'''
+
+ADMIN = r'''<div class="split"><div><h1>স্টোর পরিচালনা</h1><p class="product-brand">পণ্য, স্টক ও অর্ডার আপডেট করুন।</p></div><form method="post" action="{{ url_for('admin_logout') }}">{{ csrf }}<button class="btn btn-outline">লগআউট</button></form></div><div class="admin-nav"><a class="btn btn-outline" href="#product-add">পণ্য যোগ</a><a class="btn btn-outline" href="#products">পণ্য তালিকা</a><a class="btn btn-outline" href="#orders">অর্ডার</a></div><div class="notice">নমুনা পণ্যগুলো ডেমো। বিক্রির আগে আসল ছবি, দাম, বিবরণ ও স্টক দিয়ে সম্পাদনা/পুনরায় যোগ করুন।</div><div class="panel" id="product-add"><h2>নতুন পণ্য যোগ করুন</h2><form method="post" action="{{ url_for('admin_product_add') }}">{{ csrf }}<div class="form-grid"><div class="field"><label>পণ্যের নাম</label><input name="name" required></div><div class="field"><label>ব্র্যান্ড</label><input name="brand"></div><div class="field"><label>ক্যাটাগরি</label><select name="category_key">{% for c in categories %}<option value="{{ c['key'] }}">{{ c['name'] }}</option>{% endfor %}</select></div><div class="field"><label>দাম (৳)</label><input type="number" name="price" min="1" required></div><div class="field"><label>স্টক</label><input type="number" name="stock" min="0" value="1"></div><div class="field"><label>ছবির URL</label><input name="image" placeholder="https://..."></div><div class="field"><label>PC পার্ট টাইপ (ঐচ্ছিক)</label><select name="component_type"><option value="">সাধারণ পণ্য</option>{% for key,label in components %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select></div><div class="field"><label>CPU socket (ঐচ্ছিক)</label><input name="socket"></div><div class="field"><label>ওয়াট (ঐচ্ছিক)</label><input type="number" name="wattage" value="0"></div><div class="field" style="grid-column:1/-1"><label>বিবরণ</label><textarea name="description"></textarea></div></div><button class="btn btn-primary" style="margin-top:12px">পণ্য সেভ করুন</button></form></div><section class="section" id="products"><h2>পণ্য ({{ products|length }})</h2><div class="panel">{% for p in products %}<form method="post" action="{{ url_for('admin_product_update',pid=p['id']) }}" class="admin-row">{{ csrf }}<div><input name="name" value="{{ p['name'] }}" required><small class="product-brand">{{ p['category_name'] }}{% if p['is_demo'] %} · ডেমো{% endif %}</small></div><div><label>৳ <input type="number" name="price" value="{{ p['price'] }}" min="1" required></label></div><div><label>স্টক <input type="number" name="stock" value="{{ p['stock'] }}" min="0" required></label><button class="btn btn-small btn-dark">সেভ</button></div></form>{% endfor %}</div></section><section class="section" id="orders"><h2>সাম্প্রতিক অর্ডার</h2><div class="panel">{% for o in orders %}<form method="post" action="{{ url_for('admin_order_status',oid=o['id']) }}" class="admin-row">{{ csrf }}<div><b>{{ o['order_number'] }}</b><div class="product-brand">{{ o['customer_name'] }} · {{ o['phone'] }}</div></div><div>৳ {{ '{:,}'.format(o['total']) }}</div><div><select name="status"><option {{ 'selected' if o['status']=='নতুন' }}>নতুন</option><option {{ 'selected' if o['status']=='নিশ্চিত' }}>নিশ্চিত</option><option {{ 'selected' if o['status']=='পাঠানো হয়েছে' }}>পাঠানো হয়েছে</option><option {{ 'selected' if o['status']=='সম্পন্ন' }}>সম্পন্ন</option><option {{ 'selected' if o['status']=='বাতিল' }}>বাতিল</option></select><button class="btn btn-small btn-dark">আপডেট</button></div></form>{% else %}<p>এখনো অর্ডার নেই।</p>{% endfor %}</div></section>'''
+
+
+def get_products(where="", args=(), order="p.id DESC", limit=100):
+    return get_db().execute("""SELECT p.*,c.name AS category_name FROM products p JOIN categories c ON c.key=p.category_key
+      WHERE p.active=1 """ + where + " ORDER BY " + order + " LIMIT ?", tuple(args) + (limit,)).fetchall()
+
+
+def cart_items():
+    cart = session.get("cart", {})
+    items = []
+    if not cart:
+        return items
+    ids = []
+    for key, qty in cart.items():
+        try:
+            if int(qty) > 0:
+                ids.append(int(key))
+        except (TypeError, ValueError):
+            continue
+    if not ids:
+        return items
+    marks = ",".join("?" for _ in ids)
+    rows = get_db().execute("SELECT p.*,c.name category_name FROM products p JOIN categories c ON c.key=p.category_key WHERE p.active=1 AND p.id IN ("+marks+")", ids).fetchall()
+    for p in rows:
+        quantity = max(1, min(int(cart.get(str(p["id"]), 1)), 99))
+        if p["stock"] > 0:
+            items.append({**dict(p), "quantity": min(quantity, p["stock"])})
+    return items
+
+
+def send_order_email(order_number, email, name, total):
+    username = os.environ.get("MAIL_USERNAME", "").strip()
+    password = os.environ.get("MAIL_PASSWORD", "").replace(" ", "").strip()
+    if not username or not password or not email:
+        return False
+    msg = EmailMessage()
+    msg["Subject"] = "Faiz Online Shop — Order " + order_number
+    msg["From"] = username
+    msg["To"] = email
+    msg.set_content(f"Hello {name},\n\nWe received your order {order_number}. Total: BDT {total:,}.\nSign in to view order updates.\n\nFaiz Online Shop")
+    try:
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=12) as server:
+            server.starttls()
+            server.login(username, password)
+            server.send_message(msg)
+        return True
+    except Exception:
+        app.logger.exception("Order confirmation email could not be sent")
+        return False
+
+
+def deliver_registration_otp(email, phone, otp):
+    token = os.environ.get("WHATSAPP_ACCESS_TOKEN", "").strip()
+    phone_id = os.environ.get("WHATSAPP_PHONE_NUMBER_ID", "").strip()
+    if phone and token and phone_id:
+        recipient = re.sub(r"\D", "", phone)
+        if recipient.startswith("00"):
+            recipient = recipient[2:]
+        elif recipient.startswith("0"):
+            recipient = "880" + recipient[1:]
+        elif not recipient.startswith("880"):
+            recipient = "880" + recipient
+        version = os.environ.get("WHATSAPP_GRAPH_VERSION", "v27.0").strip()
+        template_name = os.environ.get("WHATSAPP_OTP_TEMPLATE", "faiz_verification_code").strip()
+        language = os.environ.get("WHATSAPP_OTP_LANGUAGE", "en_US").strip()
+        payload = {"messaging_product":"whatsapp","to":recipient,"type":"template","template":{
+          "name":template_name,"language":{"code":language},"components":[{"type":"body","parameters":[{"type":"text","text":otp}]}]}}
+        req = urllib.request.Request("https://graph.facebook.com/"+version+"/"+phone_id+"/messages",
+          data=json.dumps(payload).encode("utf-8"),
+          headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=18) as response:
+                result = json.loads(response.read().decode("utf-8", errors="replace"))
+            if result.get("messages"):
+                return "WhatsApp"
+            raise RuntimeError("WhatsApp provider did not confirm message delivery")
+        except Exception as exc:
+            app.logger.warning("WhatsApp OTP delivery failed: %s", type(exc).__name__)
+            raise RuntimeError("WhatsApp OTP পাঠানো যায়নি। WhatsApp Business কনফিগারেশন যাচাই করুন।") from exc
+    username = os.environ.get("MAIL_USERNAME", "").strip()
+    password = os.environ.get("MAIL_PASSWORD", "").replace(" ", "").strip()
+    if email and username and password:
+        msg = EmailMessage()
+        msg["Subject"] = "Faiz Online Shop — Verification code"
+        msg["From"] = username
+        msg["To"] = email
+        msg.set_content(f"Your Faiz Online Shop verification code is {otp}. It expires in 10 minutes. Do not share this code.")
+        try:
+            with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
+                server.starttls()
+                server.login(username, password)
+                server.send_message(msg)
+            return "ইমেইল"
+        except Exception as exc:
+            app.logger.warning("Email OTP delivery failed: %s", type(exc).__name__)
+            raise RuntimeError("ইমেইল OTP পাঠানো যায়নি। Render-এর email settings যাচাই করুন।") from exc
+    raise RuntimeError("OTP পাঠানোর মাধ্যম সেট করা নেই। Render-এ mail অথবা WhatsApp Business settings লাগবে।")
+
+
+@app.route("/")
+def home():
+    rows = get_products(order="p.created_at DESC,p.id DESC", limit=8)
+    return page(HOME, "কম্পিউটার ও প্রযুক্তিপণ্যের অনলাইন শপ", products=rows, card=render_product_card, canonical=PUBLIC_URL + "/")
+
+
+@app.route("/shop")
+def shop():
+    q = (request.args.get("q") or "").strip()[:100]
+    cat = (request.args.get("cat") or "").strip()
+    sort = request.args.get("sort", "")
+    clauses, args = [], []
+    if q:
+        clauses.append("(p.name LIKE ? OR p.brand LIKE ? OR p.description LIKE ?)")
+        args.extend(["%" + q + "%"] * 3)
+    if cat:
+        clauses.append("p.category_key=?")
+        args.append(cat)
+    where = " AND " + " AND ".join(clauses) if clauses else ""
+    ordering = "p.price ASC" if sort == "price" else ("p.price DESC" if sort == "price_desc" else "p.id DESC")
+    products = get_products(where, args, ordering, 100)
+    heading = "সব পণ্য" if not cat else next((c[1] for c in CATEGORIES if c[0] == cat), "পণ্য")
+    if q:
+        heading = "‘" + q + "’ এর ফলাফল"
+    return page(SHOP, heading + " | পণ্য", products=products, card=render_product_card, q=q, cat=cat, heading=heading)
+
+
+@app.route("/product/<int:pid>")
+def product_detail(pid):
+    p = get_db().execute("SELECT p.*,c.name category_name FROM products p JOIN categories c ON c.key=p.category_key WHERE p.id=? AND p.active=1", (pid,)).fetchone()
+    if not p:
+        abort(404)
+    related = get_products(" AND p.category_key=? AND p.id<>?", (p["category_key"], pid), "p.id DESC", 4)
+    schema = json.dumps({"@context":"https://schema.org","@type":"Product","name":p["name"],"image":[p["image"]],"description":p["description"],"brand":{"@type":"Brand","name":p["brand"] or SITE_NAME},"offers":{"@type":"Offer","priceCurrency":"BDT","price":p["price"],"availability":"https://schema.org/" + ("InStock" if p["stock"] else "OutOfStock"),"url":PUBLIC_URL+request.path}}, ensure_ascii=False).replace("</", "<\\/")
+    html = PRODUCT + '<script type="application/ld+json">' + schema + "</script>"
+    return page(html, p["name"], p["description"][:155], canonical=PUBLIC_URL + request.path, p=p, related=related, card=render_product_card)
+
+
+@app.route("/pc-builder", methods=["GET", "POST"])
+def pc_builder():
+    selected = {}
+    by_type = {}
+    db = get_db()
+    for key, _label in COMPONENTS:
+        by_type[key] = db.execute("SELECT * FROM products WHERE active=1 AND component_type=? ORDER BY price", (key,)).fetchall()
+    if request.method == "POST":
+        chosen = {}
+        for key, _label in COMPONENTS:
+            raw = (request.form.get("part_" + key) or "").strip()
+            if raw:
+                try:
+                    pid = int(raw)
+                except ValueError:
+                    continue
+                product = db.execute("SELECT * FROM products WHERE id=? AND active=1 AND stock>0 AND component_type=?", (pid,key)).fetchone()
+                if product:
+                    chosen[key] = product
+                    selected[key] = pid
+        cpu, board = chosen.get("cpu"), chosen.get("motherboard")
+        if cpu and board and cpu["socket"] and board["socket"] and cpu["socket"] != board["socket"]:
+            flash("CPU ও মাদারবোর্ডের socket মিলছে না। একই socket-এর পার্ট বাছুন।", "danger")
+        elif not chosen:
+            flash("কার্টে নেওয়ার আগে অন্তত একটি স্টকে থাকা পার্ট বাছুন।", "warning")
+        else:
+            ids = []
+            for product in chosen.values():
+                sid = str(product["id"])
+                session.setdefault("cart", {})
+                cart = dict(session["cart"])
+                cart[sid] = min(99, int(cart.get(sid, 0)) + 1)
+                session["cart"] = cart
+                ids.append(sid)
+            flash(str(len(ids)) + "টি PC পার্ট কার্টে যোগ হয়েছে।", "success")
+            return redirect(url_for("cart"))
+    return page(BUILDER, "PC Builder | নিজের কম্পিউটার বানান", "কম্পিউটারের পার্ট বাছুন, socket compatibility ও আনুমানিক power দেখুন.", canonical=PUBLIC_URL+"/pc-builder", by_type=by_type, components=COMPONENTS, selected=selected)
+
+
+@app.route("/cart/add/<int:pid>", methods=["POST"])
+def add_to_cart(pid):
+    product = get_db().execute("SELECT id,stock FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+    if not product or product["stock"] < 1:
+        flash("এই পণ্যটি এখন স্টকে নেই।", "warning")
+        return redirect(request.referrer or url_for("shop"))
+    try:
+        quantity = max(1, min(99, int(request.form.get("quantity", 1))))
+    except (TypeError, ValueError):
+        quantity = 1
+    cart = dict(session.get("cart", {}))
+    cart[str(pid)] = min(product["stock"], int(cart.get(str(pid), 0)) + quantity)
+    session["cart"] = cart
+    flash("পণ্য কার্টে যোগ হয়েছে।", "success")
+    return redirect(url_for("cart"))
+
+
+@app.route("/cart")
+def cart():
+    items = cart_items()
+    total = sum(i["price"] * i["quantity"] for i in items)
+    return page(CART, "শপিং কার্ট", items=items, total=total)
+
+
+@app.route("/cart/update", methods=["POST"])
+def cart_update():
+    cart_data = dict(session.get("cart", {}))
+    remove = request.form.get("remove")
+    if remove:
+        cart_data.pop(str(remove), None)
+    else:
+        for key in list(cart_data):
+            try:
+                qty = max(0, min(99, int(request.form.get("qty_" + key, cart_data[key]))))
+            except (TypeError, ValueError):
+                qty = 1
+            if qty == 0:
+                cart_data.pop(key, None)
+            else:
+                cart_data[key] = qty
+    session["cart"] = cart_data
+    return redirect(url_for("cart"))
+
+
+@app.route("/wishlist")
+def wishlist_page():
+    ids = session.get("wishlist", [])
+    rows = []
+    if ids:
+        rows = get_db().execute("SELECT p.*,c.name category_name FROM products p JOIN categories c ON c.key=p.category_key WHERE p.active=1 AND p.id IN ("+",".join("?" for _ in ids)+")", ids).fetchall()
+    body = r'''<h1>পছন্দের পণ্য</h1>{% if products %}<div class="product-grid">{% for p in products %}{{ card(p=p)|safe }}{% endfor %}</div>{% else %}<div class="panel empty">এখনো কোনো পণ্য পছন্দের তালিকায় নেই।</div>{% endif %}'''
+    return page(body, "পছন্দের পণ্য", products=rows, card=render_product_card)
+
+
+@app.route("/wishlist/toggle/<int:pid>", methods=["POST"])
+def wishlist_toggle(pid):
+    if not get_db().execute("SELECT id FROM products WHERE id=? AND active=1", (pid,)).fetchone():
+        abort(404)
+    ids = list(session.get("wishlist", []))
+    if pid in ids:
+        ids.remove(pid)
+        flash("পছন্দের তালিকা থেকে সরানো হয়েছে।", "success")
+    else:
+        ids = (ids + [pid])[-50:]
+        flash("পছন্দের তালিকায় যোগ হয়েছে।", "success")
+    session["wishlist"] = ids
+    return redirect(request.referrer or url_for("wishlist_page"))
+
+
+@app.route("/register", methods=["GET", "POST"])
+@app.route("/customer/register", methods=["GET", "POST"])
+def register():
+    if request.method == "POST":
+        name = (request.form.get("name") or "").strip()[:120]
+        email = (request.form.get("email") or "").strip().lower()[:254]
+        phone = (request.form.get("phone") or "").strip()[:32]
+        password = request.form.get("password", "")
+        if not name or "@" not in email or len(password) < 8:
+            flash("নাম, সঠিক ইমেইল ও কমপক্ষে ৮ অক্ষরের পাসওয়ার্ড দিন।", "danger")
+        else:
+            db = get_db()
+            if db.execute("SELECT 1 FROM users WHERE lower(email)=?", (email,)).fetchone():
+                flash("এই ইমেইলে অ্যাকাউন্ট আছে—লগইন করুন।", "warning")
+            else:
+                now = time.time()
+                pending = db.execute("SELECT sent_at FROM pending_registrations WHERE email=?", (email,)).fetchone()
+                if pending and now - pending["sent_at"] < 60:
+                    flash("নতুন OTP পাঠানোর আগে এক মিনিট অপেক্ষা করুন।", "warning")
+                else:
+                    otp = f"{secrets.randbelow(1000000):06d}"
+                    db.execute("INSERT OR REPLACE INTO pending_registrations(email,name,phone,password_hash,otp_hash,expires_at,sent_at,attempts) VALUES(?,?,?,?,?,?,?,0)",
+                      (email,name,phone,generate_password_hash(password,method="pbkdf2:sha256"),generate_password_hash(otp,method="pbkdf2:sha256"),now+600,now))
+                    db.commit()
+                    try:
+                        channel = deliver_registration_otp(email,phone,otp)
+                        session["pending_email"] = email
+                        flash("যাচাই কোড " + channel + " পাঠানো হয়েছে।", "success")
+                        return redirect(url_for("verify_otp"))
+                    except Exception as exc:
+                        db.execute("DELETE FROM pending_registrations WHERE email=?", (email,))
+                        db.commit()
+                        flash(str(exc), "danger")
+    return page(AUTH, "অ্যাকাউন্ট খুলুন", "Faiz Online Shop-এ গ্রাহক অ্যাকাউন্ট তৈরি করুন।", heading="অ্যাকাউন্ট খুলুন", subheading="অর্ডার ও ডেলিভারি আপডেট এক জায়গায় রাখুন।", mode="register")
+
+
+VERIFY_OTP = r'''<div style="max-width:470px;margin:28px auto" class="panel"><h1>OTP যাচাই</h1><p>নিবন্ধনের সময় দেওয়া WhatsApp বা ইমেইলে পাঠানো ৬ সংখ্যার কোড লিখুন। কোড ১০ মিনিট কার্যকর থাকবে।</p><form method="post">{{ csrf }}<div class="field"><label>৬ সংখ্যার OTP</label><input name="otp" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" autocomplete="one-time-code" required></div><button class="btn btn-primary" style="margin-top:12px;width:100%">যাচাই করে অ্যাকাউন্ট খুলুন</button></form><form method="post" action="{{ url_for('resend_otp') }}" style="margin-top:9px">{{ csrf }}<button class="btn btn-outline" style="width:100%">আবার OTP পাঠান</button></form></div>'''
+
+
+@app.route("/verify-otp", methods=["GET", "POST"])
+@app.route("/customer/verify-otp", methods=["GET", "POST"])
+def verify_otp():
+    email = session.get("pending_email")
+    if not email:
+        return redirect(url_for("register"))
+    db = get_db()
+    pending = db.execute("SELECT * FROM pending_registrations WHERE email=?", (email,)).fetchone()
+    if not pending:
+        session.pop("pending_email", None)
+        return redirect(url_for("register"))
+    if request.method == "POST":
+        if pending["expires_at"] < time.time() or pending["attempts"] >= 5:
+            db.execute("DELETE FROM pending_registrations WHERE email=?", (email,))
+            db.commit()
+            session.pop("pending_email", None)
+            flash("OTP-এর মেয়াদ শেষ। আবার অ্যাকাউন্ট তৈরি করুন।", "warning")
+            return redirect(url_for("register"))
+        otp = (request.form.get("otp") or "").strip()
+        if check_password_hash(pending["otp_hash"], otp):
+            try:
+                cur = db.execute("INSERT INTO users(name,email,phone,password_hash) VALUES(?,?,?,?)", (pending["name"],pending["email"],pending["phone"],pending["password_hash"]))
+                db.execute("DELETE FROM pending_registrations WHERE email=?", (email,))
+                db.commit()
+                saved_cart, saved_wishlist = session.get("cart", {}), session.get("wishlist", [])
+                session.clear()
+                session["user_id"],session["user_name"],session["user_email"],session["user_phone"] = cur.lastrowid,pending["name"],pending["email"],pending["phone"]
+                if saved_cart: session["cart"] = saved_cart
+                if saved_wishlist: session["wishlist"] = saved_wishlist
+                session.permanent = True
+                flash("OTP যাচাই হয়েছে। অ্যাকাউন্ট তৈরি হয়েছে।", "success")
+                return redirect(url_for("home"))
+            except sqlite3.IntegrityError:
+                db.rollback()
+                flash("এই ইমেইলে অ্যাকাউন্ট আছে—লগইন করুন।", "warning")
+                return redirect(url_for("login"))
+        db.execute("UPDATE pending_registrations SET attempts=attempts+1 WHERE email=?", (email,))
+        db.commit()
+        flash("OTP ভুল। আবার যাচাই করুন।", "danger")
+    return page(VERIFY_OTP, "OTP যাচাই", "নিরাপদে অ্যাকাউন্ট যাচাই করুন।")
+
+
+@app.route("/resend-otp", methods=["POST"])
+def resend_otp():
+    email = session.get("pending_email")
+    if not email:
+        return redirect(url_for("register"))
+    db = get_db()
+    pending = db.execute("SELECT * FROM pending_registrations WHERE email=?", (email,)).fetchone()
+    if not pending:
+        return redirect(url_for("register"))
+    now = time.time()
+    if now - pending["sent_at"] < 60:
+        flash("নতুন OTP পাঠানোর আগে এক মিনিট অপেক্ষা করুন।", "warning")
+        return redirect(url_for("verify_otp"))
+    otp = f"{secrets.randbelow(1000000):06d}"
+    db.execute("UPDATE pending_registrations SET otp_hash=?,expires_at=?,sent_at=?,attempts=0 WHERE email=?", (generate_password_hash(otp,method="pbkdf2:sha256"),now+600,now,email))
+    db.commit()
+    try:
+        channel = deliver_registration_otp(email,pending["phone"],otp)
+        flash("নতুন OTP " + channel + " পাঠানো হয়েছে।", "success")
+    except Exception as exc:
+        flash(str(exc), "danger")
+    return redirect(url_for("verify_otp"))
+
+
+@app.route("/login", methods=["GET", "POST"])
+@app.route("/customer/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        email = (request.form.get("email") or "").strip().lower()
+        password = request.form.get("password", "")
+        user = get_db().execute("SELECT * FROM users WHERE lower(email)=?", (email,)).fetchone()
+        if user and check_password_hash(user["password_hash"], password):
+            saved_cart = session.get("cart", {})
+            saved_wishlist = session.get("wishlist", [])
+            session.clear()
+            session["user_id"], session["user_name"], session["user_email"], session["user_phone"] = user["id"], user["name"], user["email"], user["phone"]
+            if saved_cart:
+                session["cart"] = saved_cart
+            if saved_wishlist:
+                session["wishlist"] = saved_wishlist
+            session.permanent = True
+            flash("লগইন হয়েছে।", "success")
+            return redirect(url_for("home"))
+        flash("ইমেইল বা পাসওয়ার্ড সঠিক নয়।", "danger")
+    return page(AUTH, "লগইন", "Faiz Online Shop-এ লগইন করুন।", heading="আবার স্বাগতম", subheading="তোমার অর্ডার দেখতে লগইন করো।", mode="login")
+
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    session.clear()
+    flash("লগআউট হয়েছে।", "success")
+    return redirect(url_for("home"))
+
+
+def oauth_json(url, data=None):
+    payload = None if data is None else urllib.parse.urlencode(data).encode()
+    req = urllib.request.Request(url, data=payload, headers={"Accept":"application/json"}, method="POST" if payload else "GET")
+    with urllib.request.urlopen(req, timeout=15) as response:
+        return json.loads(response.read().decode())
+
+
+@app.route("/auth/google")
+def oauth_start():
+    client_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+    if not client_id or not os.environ.get("GOOGLE_CLIENT_SECRET"):
+        flash("Google login এখনো কনফিগার করা হয়নি।", "warning")
+        return redirect(url_for("login"))
+    state = secrets.token_urlsafe(24)
+    session["google_state"] = state
+    callback = PUBLIC_URL + url_for("oauth_callback")
+    params = {"client_id":client_id,"redirect_uri":callback,"response_type":"code","scope":"openid email profile","state":state,"prompt":"select_account"}
+    return redirect("https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(params))
+
+
+@app.route("/auth/google/callback")
+def oauth_callback():
+    state = session.pop("google_state", None)
+    if not state or not secrets.compare_digest(state, request.args.get("state", "")):
+        flash("Google sign-in যাচাই করা যায়নি। আবার চেষ্টা করুন।", "danger")
+        return redirect(url_for("login"))
+    try:
+        callback = PUBLIC_URL + url_for("oauth_callback")
+        token = oauth_json("https://oauth2.googleapis.com/token", {"code":request.args.get("code", ""),"client_id":os.environ["GOOGLE_CLIENT_ID"],"client_secret":os.environ["GOOGLE_CLIENT_SECRET"],"redirect_uri":callback,"grant_type":"authorization_code"})
+        req = urllib.request.Request("https://openidconnect.googleapis.com/v1/userinfo", headers={"Authorization":"Bearer " + token["access_token"],"Accept":"application/json"})
+        with urllib.request.urlopen(req, timeout=15) as response:
+            profile = json.loads(response.read().decode())
+        if not profile.get("email") or not profile.get("email_verified"):
+            raise ValueError("Verified Google email required")
+        db = get_db()
+        user = db.execute("SELECT * FROM users WHERE lower(email)=?", (profile["email"].lower(),)).fetchone()
+        if not user:
+            cur = db.execute("INSERT INTO users(name,email,password_hash) VALUES(?,?,?)", (profile.get("name") or "Customer",profile["email"].lower(),generate_password_hash(secrets.token_urlsafe(32), method="pbkdf2:sha256")))
+            db.commit()
+            user = db.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
+        saved_cart = session.get("cart", {})
+        saved_wishlist = session.get("wishlist", [])
+        session.clear()
+        session["user_id"], session["user_name"], session["user_email"], session["user_phone"] = user["id"],user["name"],user["email"],user["phone"]
+        if saved_cart:
+            session["cart"] = saved_cart
+        if saved_wishlist:
+            session["wishlist"] = saved_wishlist
+        session.permanent = True
+        return redirect(url_for("home"))
+    except Exception:
+        app.logger.exception("Google OAuth sign-in failed")
+        flash("Google login সম্পন্ন হয়নি। কনফিগারেশন যাচাই করুন।", "danger")
+        return redirect(url_for("login"))
+
+
+@app.route("/checkout", methods=["GET", "POST"])
+def checkout():
+    if not session.get("user_id"):
+        flash("অর্ডার করতে আগে লগইন করুন।", "warning")
+        return redirect(url_for("login", next=url_for("checkout")))
+    items = cart_items()
+    if not items:
+        flash("কার্টে কোনো পণ্য নেই।", "warning")
+        return redirect(url_for("shop"))
+    total = sum(i["price"]*i["quantity"] for i in items)
+    if request.method == "POST":
+        name = (request.form.get("customer_name") or "").strip()[:120]
+        email = (request.form.get("email") or "").strip().lower()[:254]
+        phone = (request.form.get("phone") or "").strip()[:32]
+        address = (request.form.get("address") or "").strip()[:1000]
+        payment = request.form.get("payment_method", "cod")
+        if payment not in {"cod", "bkash"} or not all([name,email,phone,address]) or "@" not in email:
+            flash("নাম, ইমেইল, ফোন, ঠিকানা ও পেমেন্ট পদ্ধতি যাচাই করুন।", "danger")
+        else:
+            db = get_db()
+            order_number = "FZ" + datetime.now(timezone.utc).strftime("%y%m%d") + secrets.token_hex(3).upper()
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                for item in items:
+                    current = db.execute("SELECT stock FROM products WHERE id=? AND active=1", (item["id"],)).fetchone()
+                    if not current or current["stock"] < item["quantity"]:
+                        raise ValueError("একটি পণ্যের স্টক বদলে গেছে। কার্ট আপডেট করে আবার চেষ্টা করুন।")
+                cur = db.execute("INSERT INTO orders(order_number,user_id,customer_name,email,phone,address,payment_method,payment_reference,total) VALUES(?,?,?,?,?,?,?,?,?)", (order_number,session["user_id"],name,email,phone,address,payment,request.form.get("payment_reference","")[:120],total))
+                for item in items:
+                    db.execute("INSERT INTO order_items(order_id,product_id,product_name,quantity,unit_price) VALUES(?,?,?,?,?)", (cur.lastrowid,item["id"],item["name"],item["quantity"],item["price"]))
+                    db.execute("UPDATE products SET stock=stock-? WHERE id=?", (item["quantity"],item["id"]))
+                db.commit()
+            except Exception as exc:
+                db.rollback()
+                flash(str(exc) if isinstance(exc, ValueError) else "অর্ডার সেভ করা যায়নি। আবার চেষ্টা করুন।", "danger")
+                return redirect(url_for("cart"))
+            session["cart"] = {}
+            send_order_email(order_number,email,name,total)
+            return page(ORDER_DONE, "অর্ডার গ্রহণ করা হয়েছে", order_number=order_number)
+    return page(CHECKOUT, "চেকআউট", "ডেলিভারি ও পেমেন্টের তথ্য দিয়ে অর্ডার নিশ্চিত করুন।", items=items,total=total,user_name=session.get("user_name", ""),user_email=session.get("user_email", ""),user_phone=session.get("user_phone", ""))
+
+
+@app.route("/orders")
+def orders():
+    if not session.get("user_id"):
+        return redirect(url_for("login"))
+    rows = get_db().execute("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC", (session["user_id"],)).fetchall()
+    return page(ORDERS, "আমার অর্ডার", rows=rows)
+
+
+def require_admin():
+    if not session.get("is_admin"):
+        return redirect(url_for("admin_login"))
+    return None
+
+
+@app.route("/admin/login", methods=["GET", "POST"])
+def admin_login():
+    if request.method == "POST":
+        expected = os.environ.get("FAYEZ_ADMIN_PASSWORD", "")
+        username = os.environ.get("FAYEZ_ADMIN_USERNAME", "fayz")
+        if expected and secrets.compare_digest(request.form.get("username", ""), username) and secrets.compare_digest(request.form.get("password", ""), expected):
+            session.clear()
+            session["is_admin"] = True
+            return redirect(url_for("admin_dashboard"))
+        flash("অ্যাডমিন ইউজারনেম বা পাসওয়ার্ড সঠিক নয়।", "danger")
+    return page(ADMIN_LOGIN, "স্টোর অ্যাডমিন")
+
+
+@app.route("/admin")
+def admin_dashboard():
+    denied = require_admin()
+    if denied:
+        return denied
+    products = get_products(order="p.id DESC", limit=100)
+    orders = get_db().execute("SELECT * FROM orders ORDER BY id DESC LIMIT 30").fetchall()
+    return page(ADMIN, "স্টোর পরিচালনা", products=products, orders=orders, components=COMPONENTS)
+
+
+@app.route("/admin/product/add", methods=["POST"])
+def admin_product_add():
+    denied = require_admin()
+    if denied:
+        return denied
+    name = (request.form.get("name") or "").strip()[:180]
+    category_key = request.form.get("category_key", "")
+    if not name or not get_db().execute("SELECT 1 FROM categories WHERE key=?", (category_key,)).fetchone():
+        flash("পণ্যের নাম ও ক্যাটাগরি দিন।", "danger")
+        return redirect(url_for("admin_dashboard"))
+    try:
+        price = max(1, int(request.form.get("price", 0)))
+        stock = max(0, int(request.form.get("stock", 0)))
+        wattage = max(0, int(request.form.get("wattage", 0)))
+    except ValueError:
+        flash("দাম, স্টক বা wattage-এর মান ঠিক নয়।", "danger")
+        return redirect(url_for("admin_dashboard"))
+    db = get_db()
+    db.execute("INSERT INTO products(name,category_key,component_type,price,stock,image,description,brand,socket,wattage,is_demo) VALUES(?,?,?,?,?,?,?,?,?,?,0)", (name,category_key,request.form.get("component_type", ""),price,stock,(request.form.get("image") or "").strip()[:1000],(request.form.get("description") or "").strip()[:3000],(request.form.get("brand") or "").strip()[:100],(request.form.get("socket") or "").strip()[:40],wattage))
+    db.commit()
+    flash("পণ্য যোগ হয়েছে।", "success")
+    return redirect(url_for("admin_dashboard"))
+
+
+@app.route("/admin/order/<int:oid>/status", methods=["POST"])
+def admin_order_status(oid):
+    denied = require_admin()
+    if denied:
+        return denied
+    allowed = {"নতুন", "নিশ্চিত", "পাঠানো হয়েছে", "সম্পন্ন", "বাতিল"}
+    status = request.form.get("status", "")
+    if status not in allowed:
+        abort(400)
+    db = get_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        order = db.execute("SELECT status FROM orders WHERE id=?", (oid,)).fetchone()
+        if order and status == "বাতিল" and order["status"] != "বাতিল":
+            for item in db.execute("SELECT product_id,quantity FROM order_items WHERE order_id=?", (oid,)).fetchall():
+                if item["product_id"]:
+                    db.execute("UPDATE products SET stock=stock+? WHERE id=?", (item["quantity"],item["product_id"]))
+        elif order and order["status"] == "বাতিল" and status != "বাতিল":
+            for item in db.execute("SELECT product_id,quantity FROM order_items WHERE order_id=?", (oid,)).fetchall():
+                available = db.execute("SELECT stock FROM products WHERE id=?", (item["product_id"],)).fetchone()
+                if available and available["stock"] < item["quantity"]:
+                    raise ValueError("অর্ডার পুনরায় চালু করার মতো পর্যাপ্ত স্টক নেই।")
+                if item["product_id"]:
+                    db.execute("UPDATE products SET stock=stock-? WHERE id=?", (item["quantity"],item["product_id"]))
+        db.execute("UPDATE orders SET status=? WHERE id=?", (status,oid))
+        db.commit()
+    except ValueError as exc:
+        db.rollback()
+        flash(str(exc),"danger")
+        return redirect(url_for("admin_dashboard") + "#orders")
+    flash("অর্ডারের অবস্থা আপডেট হয়েছে।", "success")
+    return redirect(url_for("admin_dashboard") + "#orders")
+
+
+@app.route("/admin/product/<int:pid>/update", methods=["POST"])
+def admin_product_update(pid):
+    denied = require_admin()
+    if denied:
+        return denied
+    name = (request.form.get("name") or "").strip()[:180]
+    try:
+        price = max(1,int(request.form.get("price",0)))
+        stock = max(0,int(request.form.get("stock",0)))
+    except ValueError:
+        flash("দাম ও স্টকের সংখ্যা যাচাই করুন।","danger")
+        return redirect(url_for("admin_dashboard")+"#products")
+    if not name:
+        flash("পণ্যের নাম খালি রাখা যাবে না।","danger")
+    else:
+        db=get_db()
+        db.execute("UPDATE products SET name=?,price=?,stock=?,is_demo=0 WHERE id=?",(name,price,stock,pid))
+        db.commit()
+        flash("পণ্যের তথ্য আপডেট হয়েছে।","success")
+    return redirect(url_for("admin_dashboard")+"#products")
+
+
+@app.route("/admin/logout", methods=["POST"])
+def admin_logout():
+    session.clear()
+    return redirect(url_for("home"))
+
+
+@app.route("/robots.txt")
+def robots():
+    return "User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /login\nDisallow: /register\nSitemap: " + PUBLIC_URL + "/sitemap.xml\n", 200, {"Content-Type":"text/plain; charset=utf-8"}
+
+
+@app.route("/sitemap.xml")
+def sitemap():
+    urls = [PUBLIC_URL + "/", PUBLIC_URL + "/shop", PUBLIC_URL + "/pc-builder"]
+    urls += [PUBLIC_URL + "/shop?cat=" + urllib.parse.quote(c[0]) for c in CATEGORIES]
+    urls += [PUBLIC_URL + url_for("product_detail",pid=p["id"]) for p in get_db().execute("SELECT id FROM products WHERE active=1").fetchall()]
+    xml = '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join("<url><loc>" + url.replace("&", "&amp;") + "</loc></url>" for url in urls) + "</urlset>"
+    return xml, 200, {"Content-Type":"application/xml; charset=utf-8"}
+
+
+@app.route("/health")
+def health():
+    return {"status":"ok","service":SITE_NAME}
+
+
+@app.errorhandler(404)
+def not_found(_error):
+    body = r'''<div class="panel empty"><h1>পেজটি পাওয়া যায়নি</h1><p>লিংকটি বদলে গেছে বা সরানো হয়েছে।</p><a class="btn btn-primary" href="{{ url_for('home') }}">হোমে ফিরুন</a></div>'''
+    return page(body,"পেজ পাওয়া যায়নি"),404
+
+
+@app.errorhandler(400)
+def bad_request(error):
+    body = r'''<div class="panel empty"><h1>অনুরোধটি সম্পন্ন হয়নি</h1><p>{{ message }}</p><a class="btn btn-primary" href="{{ url_for('home') }}">হোমে ফিরুন</a></div>'''
+    return page(body,"অনুরোধ যাচাই করুন",message=getattr(error,"description","ফর্মটি রিফ্রেশ করে আবার চেষ্টা করুন।")),400
+
+
+init_db()
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))
